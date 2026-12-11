@@ -1,4 +1,5 @@
 import express from "express";
+import crypto from "crypto";
 import { adminAuth } from "../middleware/auth.middleware.js";
 import twoFactorService from "../services/twoFactor.service.js";
 
@@ -69,6 +70,38 @@ router.post(["/admin/test-otp/verify", "/test-otp/verify"], adminAuth, async (re
     return ok(res, result, result.message || "OTP verification successful.");
   } catch (error) {
     return fail(res, error.message || "OTP verification failed.", 400);
+  }
+});
+
+/**
+ * POST /api/auth/send-custom-otp
+ * Public (or x-relay-secret protected if SMS_RELAY_SECRET is set) SMS OTP relay.
+ * Sends the caller's pre-generated 6-digit OTP via 2Factor without storing or generating an OTP.
+ */
+router.post("/auth/send-custom-otp", async (req, res) => {
+  try {
+    const relaySecret = String(process.env.SMS_RELAY_SECRET || "").trim();
+    if (relaySecret) {
+      const providedSecret = String(req.headers["x-relay-secret"] || "");
+      const expectedBuf = Buffer.from(relaySecret, "utf8");
+      const providedBuf = Buffer.from(providedSecret, "utf8");
+      if (expectedBuf.length !== providedBuf.length || !crypto.timingSafeEqual(expectedBuf, providedBuf)) {
+        return fail(res, "Unauthorized relay request.", 401);
+      }
+    }
+
+    const { mobile_no, otp } = req.body || {};
+    const data = await twoFactorService.dispatchCustomOtpRelay({
+      mobile: mobile_no,
+      otp,
+    });
+    return ok(res, data, "OTP sent successfully via SMS.");
+  } catch (error) {
+    if (error.statusCode === 400) {
+      return fail(res, error.message, 400);
+    }
+    console.warn("[TwoFactor Relay Error]:", error.message);
+    return fail(res, "Failed to send SMS OTP.", 502);
   }
 });
 

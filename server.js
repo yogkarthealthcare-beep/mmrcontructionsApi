@@ -2605,20 +2605,33 @@ const genOTP = () => String(Math.floor(100000 + Math.random() * 900000));
 
 // Safe insert into otp_log with manual MAX(otp_id)+1 primary key calculation to bypass sequence collision
 const safeInsertOtpLog = async (userType, refId, mobile, otpCode, purpose, expiresAt) => {
-  try {
-    const [maxRow] = await sql`SELECT COALESCE(MAX(otp_id), 0) + 1 AS next_id FROM otp_log`;
-    const nextId = Number(maxRow?.next_id || 1);
+  const execInsert = async () => {
+    try {
+      const [maxRow] = await sql`SELECT COALESCE(MAX(otp_id), 0) + 1 AS next_id FROM otp_log`;
+      const nextId = Number(maxRow?.next_id || 1);
 
-    await sql`
-      INSERT INTO otp_log (otp_id, user_type, reference_id, mobile, otp_code, purpose, expires_at)
-      VALUES (${nextId}, ${userType}, ${refId}, ${mobile}, ${otpCode}, ${purpose}, ${expiresAt})`;
-  } catch (e) {
-    if (e.message && (e.message.includes("otp_log_pkey") || e.message.includes("unique constraint") || e.message.includes("duplicate key"))) {
-      const [maxRow2] = await sql`SELECT COALESCE(MAX(otp_id), 0) + 10 AS next_id FROM otp_log`;
-      const nextId2 = Number(maxRow2?.next_id || 100);
       await sql`
         INSERT INTO otp_log (otp_id, user_type, reference_id, mobile, otp_code, purpose, expires_at)
-        VALUES (${nextId2}, ${userType}, ${refId}, ${mobile}, ${otpCode}, ${purpose}, ${expiresAt})`;
+        VALUES (${nextId}, ${userType}, ${refId}, ${mobile}, ${otpCode}, ${purpose}, ${expiresAt})`;
+    } catch (e) {
+      if (e.message && (e.message.includes("otp_log_pkey") || e.message.includes("unique constraint") || e.message.includes("duplicate key"))) {
+        const [maxRow2] = await sql`SELECT COALESCE(MAX(otp_id), 0) + 10 AS next_id FROM otp_log`;
+        const nextId2 = Number(maxRow2?.next_id || 100);
+        await sql`
+          INSERT INTO otp_log (otp_id, user_type, reference_id, mobile, otp_code, purpose, expires_at)
+          VALUES (${nextId2}, ${userType}, ${refId}, ${mobile}, ${otpCode}, ${purpose}, ${expiresAt})`;
+      } else {
+        throw e;
+      }
+    }
+  };
+
+  try {
+    await execInsert();
+  } catch (e) {
+    if (e.message && e.message.includes("reference_id") && e.message.includes("not-null")) {
+      await sql`ALTER TABLE otp_log ALTER COLUMN reference_id DROP NOT NULL`.catch(() => { });
+      await execInsert();
     } else {
       await sql`
         INSERT INTO otp_log (user_type, reference_id, mobile, otp_code, purpose, expires_at)
@@ -4424,8 +4437,16 @@ app.post("/api/auth/send-otp", async (req, res) => {
       WHERE (mobile = ${rawMobile} OR mobile = ${normalizedMobile} OR RIGHT(regexp_replace(mobile, '\\D', '', 'g'), 10) = ${normalizedMobile})
         AND purpose = ${purpose} AND is_used = FALSE`;
 
+    // Resolve user_id if mobile belongs to an existing user; otherwise null (for pre-registration/guest OTP)
+    const [matchedUser] = await sql`
+      SELECT user_id FROM users
+      WHERE RIGHT(regexp_replace(COALESCE(mobile_no, ''), '\\D', '', 'g'), 10) = ${normalizedMobile}
+      LIMIT 1
+    `.catch(() => []);
+    const refUserId = matchedUser?.user_id ?? null;
+
     // Persist OTP for verification on login/reset
-    await safeInsertOtpLog('User', null, normalizedMobile, otp, purpose, exp);
+    await safeInsertOtpLog('User', refUserId, normalizedMobile, otp, purpose, exp);
 
     // Dispatch SMS OTP via 2Factor if configured (STRICTLY SMS - NO VOICE CALL / NO OBD)
     try {
@@ -18605,6 +18626,7 @@ if (shouldStartServer) {
         requireCommissionEngineSchema().catch((e) => console.warn("[MMR API] Commission schema warning:", e.message)),
         ensureAdminUserAccount().catch((e) => console.warn("[MMR API] Admin account ensure warning:", e.message)),
         sql`ALTER TABLE user_documents ADD COLUMN IF NOT EXISTS updated_at TIMESTAMPTZ DEFAULT NOW()`.catch(() => { }),
+        sql`ALTER TABLE otp_log ALTER COLUMN reference_id DROP NOT NULL`.catch(() => { }),
         (async () => {
           try {
             await sql`ALTER TABLE users ADD COLUMN IF NOT EXISTS is_verified BOOLEAN DEFAULT FALSE`.catch(() => { });

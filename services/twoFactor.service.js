@@ -906,6 +906,76 @@ export class TwoFactorService {
   }
 
   /**
+   * Dispatch a caller-supplied 6-digit OTP via 2Factor SMS-only endpoint without
+   * generating a new OTP or creating/requiring any user or OTP database record.
+   */
+  async dispatchCustomOtpRelay({ mobile, otp }) {
+    const isValidMobileType = typeof mobile === "string" || typeof mobile === "number";
+    const isValidOtpType = typeof otp === "string" || typeof otp === "number";
+    const normalizedMobile = isValidMobileType ? normalizeIndianMobile(mobile) : null;
+    const cleanOtp = isValidOtpType ? String(otp).trim() : "";
+
+    if (!normalizedMobile || !/^\d{6}$/.test(cleanOtp)) {
+      const validationErr = new Error("Valid 10-digit mobile_no and 6-digit otp are required.");
+      validationErr.statusCode = 400;
+      throw validationErr;
+    }
+
+    let apiKey = String(process.env.TWO_FACTOR_API_KEY || "").trim();
+    let templateIdentifiers = {};
+
+    if (!apiKey) {
+      const config = await this.getConfigWithDecryptedKey();
+      apiKey = config.apiKey;
+      templateIdentifiers = config.templateIdentifiers || {};
+    }
+
+    const templateName = String(process.env.TWO_FACTOR_TEMPLATE || "OTP Verification").trim() || "OTP Verification";
+    const templateIdentifier = (templateIdentifiers && templateIdentifiers[templateName])
+      ? String(templateIdentifiers[templateName]).trim()
+      : templateName;
+    const encodedTemplate = encodeURIComponent(templateIdentifier).replace(/%20/g, "+");
+
+    const targetPhone = `91${normalizedMobile}`;
+    const endpointUrl = `https://2factor.in/API/V1/${encodeURIComponent(apiKey)}/SMS/${targetPhone}/${encodeURIComponent(cleanOtp)}/${encodedTemplate}`;
+
+    let responseJson = null;
+    try {
+      const controller = new AbortController();
+      const timeoutId = setTimeout(() => controller.abort(), 15000);
+
+      const resp = await fetch(endpointUrl, {
+        method: "GET",
+        headers: {
+          "Accept": "application/json",
+        },
+        signal: controller.signal,
+      });
+      clearTimeout(timeoutId);
+      responseJson = await resp.json();
+    } catch (fetchErr) {
+      const reason = fetchErr?.name === "AbortError" ? "Timeout" : "NetworkError";
+      console.warn(`[TwoFactor Debug] SMS Relay | Template: ${templateName} | Mobile: ${maskMobile(normalizedMobile)} | Status: failure (${reason})`);
+      const gatewayErr = new Error("Failed to send SMS OTP.");
+      gatewayErr.statusCode = 502;
+      throw gatewayErr;
+    }
+
+    const isSuccess = Boolean(responseJson && responseJson.Status === "Success");
+    console.log(`[TwoFactor Debug] SMS Relay | Template: ${templateName} | Mobile: ${maskMobile(normalizedMobile)} | Status: ${isSuccess ? "success" : "failure"}`);
+
+    if (!isSuccess) {
+      const gatewayErr = new Error("Failed to send SMS OTP.");
+      gatewayErr.statusCode = 502;
+      throw gatewayErr;
+    }
+
+    return {
+      mobile_no: normalizedMobile,
+    };
+  }
+
+  /**
    * Retrieve recent audit logs for the admin test page.
    */
   async getLogs(limit = 20) {

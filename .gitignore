@@ -24,3 +24,4 @@ test-db.*
 tmp_schema/
 
 backups/*.json
+backups/*.dump
